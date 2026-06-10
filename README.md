@@ -132,6 +132,21 @@ The server exposes a simple REST API at `localhost:3333`:
 
 ---
 
+## Hosting
+
+This app is designed to run locally — the extension hardcodes `localhost:3333` and your data stays on your machine. Hosting it remotely is possible but requires updating every `localhost:3333` reference in `content.js`, `popup.js`, and the extension manifest, plus adding some auth so the API isn't public.
+
+If you do want it hosted, the realistic free options:
+
+| Platform | Notes |
+|---|---|
+| **Railway** | Best fit. Supports Node.js, persistent volumes (SQLite survives redeploys). Free tier: $5 credit/month — enough for a small always-on app. |
+| **Fly.io** | Free tier with 3 VMs and persistent volumes. More setup (own CLI) but reliable and never sleeps. |
+| **Render** | Free Node.js hosting but **sleeps after 15 min of inactivity** — the extension will fail on the first tag attempt after a sleep. Persistent disk is paid. |
+| **Vercel / Netlify** | Serverless only — no persistent disk, SQLite won't work. Fine for hosting just the frontend as a static site if you keep the server local. |
+
+---
+
 ## Requirements
 
 - Node.js 22+
