@@ -32,6 +32,13 @@
         "mac": "Command+Shift+S"
       },
       "description": "Tag current video moment"
+    },
+    "highlight-text": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+H",
+        "mac": "Command+Shift+H"
+      },
+      "description": "Highlight selected text"
     }
   }
 }

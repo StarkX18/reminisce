@@ -1,3 +1,19 @@
+// ─── Server fetch (proxied via background to bypass page CSP) ───────────────
+
+function serverFetch(url, options = {}) {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage({
+      action: 'fetch',
+      url,
+      options: { method: options.method || 'GET', headers: options.headers, body: options.body },
+    }, resp => {
+      if (chrome.runtime.lastError || !resp) { reject(new Error('no response')); return; }
+      if (!resp.ok) { reject(new Error(resp.status)); return; }
+      resolve({ ok: resp.ok, json: () => JSON.parse(resp.body) });
+    });
+  });
+}
+
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 let overlayHost = null;   // tagging overlay
@@ -110,7 +126,7 @@ function showEditOverlay(tagId, currentNote) {
     saveBtn.textContent = 'Saving…';
     errEl.textContent = '';
     try {
-      const res = await fetch(`http://localhost:3333/tags/${tagId}`, {
+      const res = await serverFetch(`http://localhost:3333/tags/${tagId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ note: textarea.value.trim() || null }),
@@ -294,7 +310,7 @@ async function loadMarkersForCurrentPage() {
   removeMarkers();
   const url = canonicalUrl();
   try {
-    const res = await fetch(`http://localhost:3333/tags?url=${encodeURIComponent(url)}`);
+    const res = await serverFetch(`http://localhost:3333/tags?url=${encodeURIComponent(url)}`);
     if (!res.ok) return;
     const tags = await res.json();
     if (!tags.length) return;
@@ -374,7 +390,7 @@ function showOverlay(video) {
     saveBtn.textContent = 'Saving…';
     err.textContent = '';
     try {
-      const res = await fetch('http://localhost:3333/tags', {
+      const res = await serverFetch('http://localhost:3333/tags', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -417,6 +433,214 @@ function showOverlay(video) {
   });
 }
 
+// ─── Text highlights ─────────────────────────────────────────────────────────
+
+const HL_COLORS = [
+  'rgba(245,197,24,0.35)',   // yellow
+  'rgba(52,211,153,0.35)',   // green
+  'rgba(96,165,250,0.35)',   // blue
+  'rgba(244,114,182,0.35)',  // pink
+  'rgba(251,146,60,0.35)',   // orange
+  'rgba(167,139,250,0.35)',  // purple
+];
+
+function hlColor(id) {
+  return HL_COLORS[id % HL_COLORS.length];
+}
+
+let highlightOverlayHost = null;
+
+function showHighlightOverlay() {
+  if (highlightOverlayHost) return;
+
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return;
+  const selectedText = sel.toString().trim();
+  if (!selectedText) return;
+
+  // Capture everything from the live selection BEFORE the overlay touches the DOM
+  const range = sel.getRangeAt(0);
+  const capturedRange = range.cloneRange();
+  const context_before = (range.startContainer.textContent || '').slice(0, range.startOffset).slice(-80);
+  const context_after  = (range.endContainer.textContent || '').slice(range.endOffset, range.endOffset + 80);
+  const preview = selectedText.length > 120 ? selectedText.slice(0, 120) + '…' : selectedText;
+  const pageUrl = location.origin + location.pathname + location.search;
+
+  const host = document.createElement('div');
+  host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+  const shadow = host.attachShadow({ mode: 'closed' });
+
+  shadow.innerHTML = `
+    <style>
+      *{box-sizing:border-box;margin:0;padding:0}
+      .backdrop{position:fixed;inset:0;background:rgba(0,0,0,.45);pointer-events:all;display:flex;align-items:center;justify-content:center;}
+      .card{background:#111;border:1px solid #2a2a2a;border-radius:14px;padding:22px 24px;width:400px;box-shadow:0 24px 80px rgba(0,0,0,.9);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#fff;}
+      .label{font-size:11px;color:#555;letter-spacing:.6px;text-transform:uppercase;margin-bottom:10px;}
+      .preview{font-size:13px;color:#bbb;background:#1a1a1a;border-left:3px solid #f5c518;padding:8px 12px;border-radius:0 6px 6px 0;margin-bottom:14px;line-height:1.55;max-height:80px;overflow:hidden;word-break:break-word;}
+      textarea{width:100%;background:#1a1a1a;border:1px solid #2e2e2e;border-radius:8px;color:#eee;font-size:14px;padding:10px 12px;resize:none;outline:none;font-family:inherit;line-height:1.55;transition:border .15s;}
+      textarea:focus{border-color:#444;}
+      textarea::placeholder{color:#3a3a3a;}
+      .hint{font-size:11px;color:#3a3a3a;margin-top:7px;}
+      .row{display:flex;justify-content:flex-end;gap:8px;margin-top:14px;}
+      button{border:none;border-radius:7px;padding:8px 18px;font-size:13px;cursor:pointer;font-family:inherit;font-weight:500;transition:background .12s;}
+      .cancel{background:#1e1e1e;color:#555;}.cancel:hover{background:#252525;color:#888;}
+      .save{background:#f5c518;color:#000;}.save:hover{background:#e0b200;}.save:disabled{opacity:.4;cursor:default;}
+      .err{font-size:12px;color:#e05a5a;margin-top:8px;text-align:right;min-height:16px;}
+    </style>
+    <div class="backdrop">
+      <div class="card">
+        <div class="label">Highlight</div>
+        <div class="preview">${escHtml(preview)}</div>
+        <textarea placeholder="Add a note… (optional)" rows="2"></textarea>
+        <div class="hint">⌘↵ to save · Esc to cancel</div>
+        <div class="row">
+          <button class="cancel">Cancel</button>
+          <button class="save">Save Highlight</button>
+        </div>
+        <div class="err"></div>
+      </div>
+    </div>
+  `;
+
+  highlightOverlayHost = host;
+  document.body.appendChild(host);
+
+  const textarea = shadow.querySelector('textarea');
+  const saveBtn  = shadow.querySelector('.save');
+  const errEl    = shadow.querySelector('.err');
+
+  setTimeout(() => textarea.focus(), 30);
+
+  function close() {
+    host.remove();
+    highlightOverlayHost = null;
+  }
+
+  async function save() {
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving…';
+    errEl.textContent = '';
+    try {
+      const res = await serverFetch('http://localhost:3333/highlights', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          page_url: pageUrl,
+          page_title: document.title,
+          selected_text: selectedText,
+          context_before,
+          context_after,
+          note: textarea.value.trim() || null,
+        }),
+      });
+      if (!res.ok) throw new Error();
+      const saved = await res.json();
+      close();
+      applyMarkWithRange(capturedRange, saved);
+    } catch {
+      errEl.textContent = 'Could not reach server. Is it running?';
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Save Highlight';
+    }
+  }
+
+  const trap = e => e.stopPropagation();
+  host.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Escape') close();
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save();
+  });
+  ['keyup', 'keypress', 'mousedown', 'mouseup', 'click', 'pointerdown'].forEach(t => host.addEventListener(t, trap));
+
+  shadow.querySelector('.save').addEventListener('click', save);
+  shadow.querySelector('.cancel').addEventListener('click', close);
+  shadow.querySelector('.backdrop').addEventListener('click', e => {
+    if (e.target === shadow.querySelector('.backdrop')) close();
+  });
+}
+
+function makeMark(h) {
+  const mark = document.createElement('mark');
+  mark.className = '__vt-hl__';
+  mark.dataset.hlId = String(h.id);
+  mark.style.cssText = `background:${hlColor(h.id)};border-radius:2px;cursor:default;padding:1px 0;`;
+  if (h.note) mark.title = h.note;
+  return mark;
+}
+
+function wrapRange(range, mark) {
+  try {
+    range.surroundContents(mark);
+    return true;
+  } catch {
+    // Selection spans element boundaries — extract and re-insert
+    try {
+      const frag = range.extractContents();
+      mark.appendChild(frag);
+      range.insertNode(mark);
+      return true;
+    } catch { return false; }
+  }
+}
+
+// Used immediately after saving — uses the live cloned Range, no re-search needed
+function applyMarkWithRange(range, h) {
+  wrapRange(range, makeMark(h));
+}
+
+// Used on page load — re-finds the text in the DOM via context matching
+function applyHighlightMark(h) {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let flatText = '';
+  let node;
+  while ((node = walker.nextNode())) {
+    const p = node.parentElement;
+    if (!p) continue;
+    const tag = p.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+    if (p.closest && p.closest('.__vt-hl__')) continue;
+    nodes.push({ node, start: flatText.length, len: node.textContent.length });
+    flatText += node.textContent;
+  }
+
+  // Try context-anchored match first, fall back to plain text search
+  let selStart = -1;
+  if (h.context_before) {
+    const idx = flatText.indexOf(h.context_before + h.selected_text);
+    if (idx !== -1) selStart = idx + h.context_before.length;
+  }
+  if (selStart === -1) {
+    const idx = flatText.indexOf(h.selected_text);
+    if (idx === -1) return;
+    selStart = idx;
+  }
+
+  const absEnd = selStart + h.selected_text.length;
+  let startNode, startOff, endNode, endOff;
+  for (const n of nodes) {
+    const nEnd = n.start + n.len;
+    if (!startNode && nEnd > selStart) { startNode = n.node; startOff = selStart - n.start; }
+    if (startNode && nEnd >= absEnd) { endNode = n.node; endOff = absEnd - n.start; break; }
+  }
+  if (!startNode || !endNode) return;
+
+  const r = document.createRange();
+  r.setStart(startNode, startOff);
+  r.setEnd(endNode, endOff);
+  wrapRange(r, makeMark(h));
+}
+
+async function loadHighlightsForCurrentPage() {
+  const pageUrl = location.origin + location.pathname + location.search;
+  try {
+    const res = await serverFetch(`http://localhost:3333/highlights?url=${encodeURIComponent(pageUrl)}`);
+    if (!res.ok) return;
+    const highlights = await res.json();
+    for (const h of highlights) applyHighlightMark(h);
+  } catch { /* server not running */ }
+}
+
 // ─── Init ────────────────────────────────────────────────────────────────────
 
 function tryOpen() {
@@ -424,14 +648,19 @@ function tryOpen() {
   if (video) showOverlay(video);
 }
 
-// Keyboard shortcut
+// Keyboard shortcuts
 document.addEventListener('keydown', e => {
-  const isTrigger = e.code === 'KeyS' && e.shiftKey && (e.metaKey || e.ctrlKey);
-  if (isTrigger && !overlayHost) {
+  if (e.code === 'KeyS' && e.shiftKey && (e.metaKey || e.ctrlKey) && !overlayHost) {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
     tryOpen();
+  }
+  if (e.code === 'KeyH' && e.shiftKey && (e.metaKey || e.ctrlKey) && !highlightOverlayHost) {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    showHighlightOverlay();
   }
 }, true);
 
@@ -440,19 +669,26 @@ chrome.runtime.onMessage.addListener(msg => {
   if (msg.action === 'openTagger') tryOpen();
 });
 
-// Load markers on page ready
+// Load markers + highlights on page ready
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', loadMarkersForCurrentPage);
+  document.addEventListener('DOMContentLoaded', () => {
+    loadMarkersForCurrentPage();
+    loadHighlightsForCurrentPage();
+  });
 } else {
   loadMarkersForCurrentPage();
+  loadHighlightsForCurrentPage();
 }
 
-// Re-load markers when URL changes (YouTube SPA navigation)
+// Re-load when URL changes (YouTube SPA navigation)
 let lastUrl = location.href;
 new MutationObserver(() => {
   if (location.href !== lastUrl) {
     lastUrl = location.href;
     removeMarkers();
-    setTimeout(loadMarkersForCurrentPage, 1000); // wait for new video to mount
+    setTimeout(() => {
+      loadMarkersForCurrentPage();
+      loadHighlightsForCurrentPage();
+    }, 1000);
   }
 }).observe(document.body, { childList: true, subtree: true });

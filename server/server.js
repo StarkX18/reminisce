@@ -24,6 +24,17 @@ db.exec(`
     created_at TEXT DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_video_url ON tags(video_url);
+  CREATE TABLE IF NOT EXISTS highlights (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    page_url TEXT NOT NULL,
+    page_title TEXT,
+    selected_text TEXT NOT NULL,
+    context_before TEXT,
+    context_after TEXT,
+    note TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_highlight_page_url ON highlights(page_url);
 `);
 
 const stmts = {
@@ -137,6 +148,71 @@ const server = http.createServer((req, res) => {
   // DELETE /tags/:id
   if (method === 'DELETE' && tagMatch) {
     stmts.del.run(tagMatch[1]);
+    return json(res, 200, { ok: true });
+  }
+
+  // ── Highlights ──────────────────────────────────────────────────────────────
+
+  function groupByPage(rows) {
+    const map = new Map();
+    for (const h of rows) {
+      if (!map.has(h.page_url)) {
+        map.set(h.page_url, { page_url: h.page_url, page_title: h.page_title, highlights: [] });
+      }
+      map.get(h.page_url).highlights.push(h);
+    }
+    return [...map.values()];
+  }
+
+  // GET /highlights  or  GET /highlights?url=...
+  if (method === 'GET' && url.pathname === '/highlights') {
+    const filterUrl = url.searchParams.get('url');
+    if (filterUrl) {
+      const rows = db.prepare(
+        `SELECT * FROM highlights WHERE page_url = ? ORDER BY created_at ASC`
+      ).all(filterUrl);
+      return json(res, 200, rows);
+    }
+    const rows = db.prepare(`SELECT * FROM highlights ORDER BY created_at DESC`).all();
+    return json(res, 200, groupByPage(rows));
+  }
+
+  // POST /highlights
+  if (method === 'POST' && url.pathname === '/highlights') {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      try {
+        const { page_url, page_title, selected_text, context_before, context_after, note } = JSON.parse(body);
+        if (!page_url || !selected_text) return json(res, 400, { error: 'page_url and selected_text required' });
+        const r = db.prepare(
+          `INSERT INTO highlights (page_url,page_title,selected_text,context_before,context_after,note) VALUES (?,?,?,?,?,?)`
+        ).run(page_url, page_title ?? null, selected_text, context_before ?? null, context_after ?? null, note ?? null);
+        json(res, 201, db.prepare(`SELECT * FROM highlights WHERE id = ?`).get(r.lastInsertRowid));
+      } catch { json(res, 400, { error: 'Invalid JSON' }); }
+    });
+    return;
+  }
+
+  const hlMatch = url.pathname.match(/^\/highlights\/(\d+)$/);
+
+  // PATCH /highlights/:id
+  if (method === 'PATCH' && hlMatch) {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      try {
+        const { note } = JSON.parse(body);
+        db.prepare(`UPDATE highlights SET note = ? WHERE id = ?`).run(note ?? null, hlMatch[1]);
+        json(res, 200, db.prepare(`SELECT * FROM highlights WHERE id = ?`).get(hlMatch[1]));
+      } catch { json(res, 400, { error: 'Invalid JSON' }); }
+    });
+    return;
+  }
+
+  // DELETE /highlights/:id
+  if (method === 'DELETE' && hlMatch) {
+    db.prepare(`DELETE FROM highlights WHERE id = ?`).run(hlMatch[1]);
     return json(res, 200, { ok: true });
   }
 
